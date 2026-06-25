@@ -1,0 +1,2 @@
+option('live555-libdir', type: 'string', value: '', description: 'Absolute OE recipe-sysroot library directory containing live555 libraries')
+option('live555-includedir', type: 'string', value: '', description: 'Absolute OE recipe-sysroot include directory containing live555 headers')
