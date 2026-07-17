@@ -1,6 +1,7 @@
 #include <algorithm>
 #include <atomic>
 #include <cerrno>
+#include <chrono>
 #include <condition_variable>
 #include <cctype>
 #include <cstdarg>
@@ -105,6 +106,7 @@ static const long HLS_HTTP_SLOW_RESPONSE_MS = 2000;
 static const unsigned HLS_HTTP_WORKER_COUNT = 2;
 static const size_t HLS_HTTP_MAX_PENDING_CLIENTS = 32;
 static const size_t HLS_HTTP_MAX_REQUEST_BYTES = 16 * 1024;
+static const long HLS_EXPLICIT_STOP_WAIT_MS = 5000;
 // Log the first completed segment before delayed playback becomes visible,
 // but do not perform periodic synchronous INFO logging in the streaming thread.
 static const unsigned HLS_SEGMENT_LOG_FIRST = 1;
@@ -233,6 +235,7 @@ typedef void (*UriParametersCallback)(const char* parameters, void* userData);
 typedef bool (*RtspClientStartCallback)(unsigned clientSessionId, const char* client, void* userData);
 typedef void (*RtspClientStopCallback)(unsigned clientSessionId, const char* client, void* userData);
 typedef void (*HlsClientCountCallback)(int count, const char* client, void* userData);
+typedef bool (*HlsExplicitStopCallback)(const char* client, void* userData);
 
 static GstElement* getElementByName(GstElement* pipeline, const char* first, const char* second = NULL) {
   if (!pipeline) return NULL;
@@ -2226,7 +2229,8 @@ public:
 
   bool start(const std::string& playlistName, unsigned port, HlsSegmentBuffer* segmentBuffer,
              UriParametersCallback uriCallback, void* uriCallbackData,
-             HlsClientCountCallback clientCallback, void* clientCallbackData) {
+             HlsClientCountCallback clientCallback, void* clientCallbackData,
+             HlsExplicitStopCallback explicitStopCallback, void* explicitStopCallbackData) {
     stop();
     int fd = ::socket(AF_INET6, SOCK_STREAM, 0);
     if (fd < 0) return false;
@@ -2261,7 +2265,10 @@ public:
       m_uriCallbackData = uriCallbackData;
       m_clientCallback = clientCallback;
       m_clientCallbackData = clientCallbackData;
+      m_explicitStopCallback = explicitStopCallback;
+      m_explicitStopCallbackData = explicitStopCallbackData;
       m_lastUriParameters.clear();
+      m_stoppedClientRequests.clear();
       m_jobs.clear();
       m_activeSockets.clear();
       resetStatsLocked();
@@ -2300,8 +2307,11 @@ public:
       clientCallbackData = m_clientCallbackData;
       hadClients = !m_recentClients.empty();
       m_recentClients.clear();
+      m_stoppedClientRequests.clear();
       m_clientCallback = NULL;
       m_clientCallbackData = NULL;
+      m_explicitStopCallback = NULL;
+      m_explicitStopCallbackData = NULL;
 
       // Wake workers blocked in recv()/send() and discard clients that have not
       // yet reached a worker. Keeping this under the mutex prevents an fd from
@@ -2394,6 +2404,7 @@ public:
 
 private:
   static const int CLIENT_TTL_SECONDS = 60;
+  static const int STOPPED_CLIENT_REQUEST_TTL_SECONDS = 10;
 
   struct ClientJob {
     int fd;
@@ -2562,8 +2573,8 @@ private:
 
   static void appendCorsHeaders(std::ostringstream& header) {
     header << "Access-Control-Allow-Origin: *\r\n"
-           << "Access-Control-Allow-Methods: GET, HEAD, OPTIONS\r\n"
-           << "Access-Control-Allow-Headers: Range\r\n"
+           << "Access-Control-Allow-Methods: GET, HEAD, DELETE, OPTIONS\r\n"
+           << "Access-Control-Allow-Headers: Range, Authorization, Content-Type, X-Requested-With\r\n"
            << "Access-Control-Expose-Headers: Content-Length, Content-Type\r\n";
   }
 
@@ -2678,7 +2689,7 @@ private:
       sendStatus(client, 204, "No Content", "text/plain", "", true);
       return;
     }
-    if (method != "GET" && method != "HEAD") {
+    if (method != "GET" && method != "HEAD" && method != "DELETE") {
       sendStatus(client, 405, "Method Not Allowed", "text/plain", "Method Not Allowed\n", method == "HEAD");
       return;
     }
@@ -2691,14 +2702,11 @@ private:
     }
 
     std::string parameters;
-    bool parametersChanged = false;
     size_t query = uri.find('?');
     if (query != std::string::npos) {
       parameters = uri.substr(query + 1);
       uri = uri.substr(0, query);
-      parametersChanged = notifyUriParameters(parameters);
     }
-    const bool firstActiveClient = noteClient(clientHost);
     if (uri.empty() || uri == "/") uri = "/" + playlistName;
     if (uri.find("..") != std::string::npos) {
       sendStatus(client, 403, "Forbidden", "text/plain", "Forbidden\n", method == "HEAD");
@@ -2706,12 +2714,42 @@ private:
     }
     while (!uri.empty() && uri[0] == '/') uri.erase(uri.begin());
 
+    if (method == "DELETE") {
+      if (uri != playlistName) {
+        sendStatus(client, 404, "Not Found", "text/plain", "Not Found\n", false);
+        return;
+      }
+      const bool wasActive = removeClient(clientHost, parameters);
+      const bool stopped = requestExplicitStop(clientHost);
+      daemonLog(stopped ? LOG_INFO : LOG_WARNING,
+        "HLS explicit stop client=%s active=%d completed=%d",
+        clientHost.c_str(), wasActive ? 1 : 0, stopped ? 1 : 0);
+      if (stopped) {
+        sendStatus(client, 204, "No Content", "text/plain", "", true);
+      } else {
+        sendStatus(client, 503, "Service Unavailable", "text/plain",
+          "Timed out waiting for HLS source stop\n", false);
+      }
+      return;
+    }
+
     if (!segmentBuffer) {
       sendStatus(client, 503, "Service Unavailable", "text/plain", "HLS segmenter not running\n", method == "HEAD");
       return;
     }
 
     if (endsWith(uri, ".m3u8")) {
+      if (!clientRequestAllowed(clientHost, parameters)) {
+        sendStatus(client, 410, "Gone", "text/plain", "HLS client session stopped\n", method == "HEAD");
+        return;
+      }
+      const bool parametersChanged = notifyUriParameters(parameters);
+      bool clientAccepted = false;
+      const bool firstActiveClient = noteClient(clientHost, parameters, clientAccepted);
+      if (!clientAccepted) {
+        sendStatus(client, 410, "Gone", "text/plain", "HLS client session stopped\n", method == "HEAD");
+        return;
+      }
       if (firstActiveClient || parametersChanged) {
         segmentBuffer->beginBootstrapSession(parameters, parametersChanged);
       }
@@ -2785,7 +2823,28 @@ private:
     return true;
   }
 
-  bool noteClient(const std::string& client) {
+  static std::string clientRequestKey(const std::string& client, const std::string& parameters) {
+    return client + "\n" + parameters;
+  }
+
+  bool stoppedClientRequestLocked(const std::string& client, const std::string& parameters, time_t now) {
+    std::map<std::string, time_t>::iterator it =
+      m_stoppedClientRequests.find(clientRequestKey(client, parameters));
+    if (it == m_stoppedClientRequests.end()) return false;
+    if (now - it->second > STOPPED_CLIENT_REQUEST_TTL_SECONDS) {
+      m_stoppedClientRequests.erase(it);
+      return false;
+    }
+    return true;
+  }
+
+  bool clientRequestAllowed(const std::string& client, const std::string& parameters) {
+    const std::string name = client.empty() ? "unknown" : client;
+    std::lock_guard<std::mutex> lock(m_mutex);
+    return !stoppedClientRequestLocked(name, parameters, std::time(NULL));
+  }
+
+  bool noteClient(const std::string& client, const std::string& parameters, bool& accepted) {
     HlsClientCountCallback callback = NULL;
     void* callbackData = NULL;
     bool added = false;
@@ -2794,11 +2853,14 @@ private:
     int count = 0;
     std::string name = client.empty() ? "unknown" : client;
     std::vector<std::string> removedClients;
+    accepted = false;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       if (!m_running) return false;
       before = static_cast<int>(m_recentClients.size());
       time_t now = std::time(NULL);
+      if (stoppedClientRequestLocked(name, parameters, now)) return false;
+      accepted = true;
       pruneRecentClientsLocked(now, &removedClients);
       firstActiveClient = m_recentClients.empty();
       added = m_recentClients.find(name) == m_recentClients.end();
@@ -2816,6 +2878,40 @@ private:
       if (added) callback(count, name.c_str(), callbackData);
     }
     return firstActiveClient && added;
+  }
+
+  bool removeClient(const std::string& client, const std::string& parameters) {
+    HlsClientCountCallback callback = NULL;
+    void* callbackData = NULL;
+    bool removed = false;
+    int count = 0;
+    std::string name = client.empty() ? "unknown" : client;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      std::map<std::string, time_t>::iterator it = m_recentClients.find(name);
+      if (it != m_recentClients.end()) {
+        m_recentClients.erase(it);
+        removed = true;
+      }
+      m_stoppedClientRequests[clientRequestKey(name, parameters)] = std::time(NULL);
+      count = static_cast<int>(m_recentClients.size());
+      if (m_recentClients.empty()) m_lastUriParameters.clear();
+      callback = m_clientCallback;
+      callbackData = m_clientCallbackData;
+    }
+    if (callback) callback(count, name.c_str(), callbackData);
+    return removed;
+  }
+
+  bool requestExplicitStop(const std::string& client) {
+    HlsExplicitStopCallback callback = NULL;
+    void* callbackData = NULL;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      callback = m_explicitStopCallback;
+      callbackData = m_explicitStopCallbackData;
+    }
+    return !callback || callback(client.c_str(), callbackData);
   }
 
   void pruneRecentClients() {
@@ -2850,6 +2946,14 @@ private:
         ++it;
       }
     }
+    for (std::map<std::string, time_t>::iterator it = m_stoppedClientRequests.begin();
+         it != m_stoppedClientRequests.end(); ) {
+      if (now - it->second > STOPPED_CLIENT_REQUEST_TTL_SECONDS) {
+        m_stoppedClientRequests.erase(it++);
+      } else {
+        ++it;
+      }
+    }
     if (m_recentClients.empty()) m_lastUriParameters.clear();
   }
 
@@ -2868,7 +2972,10 @@ private:
   std::string m_lastUriParameters;
   HlsClientCountCallback m_clientCallback = NULL;
   void* m_clientCallbackData = NULL;
+  HlsExplicitStopCallback m_explicitStopCallback = NULL;
+  void* m_explicitStopCallbackData = NULL;
   std::map<std::string, time_t> m_recentClients;
+  std::map<std::string, time_t> m_stoppedClientRequests;
 
   uint64_t m_connectionsAccepted = 0;
   uint64_t m_requestsHandled = 0;
@@ -5272,11 +5379,17 @@ private:
   }
 
   void scheduleApplyControl() {
+    bool explicitStopPending = false;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      explicitStopPending = m_explicitHlsStopRequested > m_explicitHlsStopCompleted;
+    }
     if (m_controlApplyTask) {
       m_env->taskScheduler().unscheduleDelayedTask(m_controlApplyTask);
       m_controlApplyTask = NULL;
     }
-    m_controlApplyTask = m_env->taskScheduler().scheduleDelayedTask(200000, onControlApplyTimer, this);
+    m_controlApplyTask = m_env->taskScheduler().scheduleDelayedTask(
+      explicitStopPending ? 0 : 200000, onControlApplyTimer, this);
   }
 
   void applyControl() {
@@ -5291,6 +5404,7 @@ private:
     Settings hlsServerSettings;
     int rtspClientCount;
     int hlsClientCount;
+    uint64_t explicitHlsStopRequest;
     {
       std::lock_guard<std::mutex> lock(m_mutex);
       if (!m_pendingControl) return;
@@ -5305,6 +5419,7 @@ private:
       hlsServerSettings = m_hlsServerSettings;
       rtspClientCount = m_rtspClientCount;
       hlsClientCount = m_hlsClientCount;
+      explicitHlsStopRequest = m_explicitHlsStopRequested;
       m_pendingControl = false;
     }
 
@@ -5456,13 +5571,26 @@ private:
     } else if (!s.rtspEnabled && rtspRunning) {
       stopRtspServer();
     }
+
+    if (explicitHlsStopRequest > 0) {
+      bool completed = false;
+      {
+        std::lock_guard<std::mutex> lock(m_mutex);
+        if (explicitHlsStopRequest > m_explicitHlsStopCompleted) {
+          m_explicitHlsStopCompleted = explicitHlsStopRequest;
+          completed = true;
+        }
+      }
+      if (completed) m_explicitHlsStopCondition.notify_all();
+    }
   }
 
   void startHlsServer(const Settings& s) {
     m_hlsSegments.setBootstrapDefaults(
       hlsBaseName(s), normalizedVideoCodec(s), s.width, s.height);
     if (!m_hlsServer.start(hlsPlaylistName(s), s.hlsPort, &m_hlsSegments,
-          onUriParameters, this, onHlsClientCountChanged, this)) {
+          onUriParameters, this, onHlsClientCountChanged, this,
+          onHlsExplicitStop, this)) {
       emitEncoderError("Failed to start HLS HTTP server");
       return;
     }
@@ -5582,6 +5710,34 @@ private:
   static void onHlsClientCountChanged(int count, const char* client, void* userData) {
     Enigma2Live555App* self = static_cast<Enigma2Live555App*>(userData);
     if (self) self->updateHlsClientCount(count, client);
+  }
+
+  bool requestExplicitHlsStop(const char* client) {
+    uint64_t requestId;
+    {
+      std::lock_guard<std::mutex> lock(m_mutex);
+      requestId = ++m_explicitHlsStopRequested;
+      m_pendingControl = true;
+    }
+    daemonLog(LOG_INFO, "HLS explicit source stop requested id=%llu%s%s",
+      static_cast<unsigned long long>(requestId),
+      client && *client ? " client=" : "", client && *client ? client : "");
+    m_scheduler->triggerEvent(m_controlEvent, this);
+
+    std::unique_lock<std::mutex> lock(m_mutex);
+    const bool completed = m_explicitHlsStopCondition.wait_for(
+      lock, std::chrono::milliseconds(HLS_EXPLICIT_STOP_WAIT_MS),
+      [this, requestId] { return m_explicitHlsStopCompleted >= requestId; });
+    if (!completed) {
+      daemonLog(LOG_WARNING, "HLS explicit source stop timed out id=%llu",
+        static_cast<unsigned long long>(requestId));
+    }
+    return completed;
+  }
+
+  static bool onHlsExplicitStop(const char* client, void* userData) {
+    Enigma2Live555App* self = static_cast<Enigma2Live555App*>(userData);
+    return self ? self->requestExplicitHlsStop(client) : false;
   }
 
   static bool onRtspClientStart(unsigned clientSessionId, const char* client, void* userData) {
@@ -5949,6 +6105,9 @@ private:
   bool m_haveSourceSettings = false;
   int m_rtspClientCount = 0;
   int m_hlsClientCount = 0;
+  std::condition_variable m_explicitHlsStopCondition;
+  uint64_t m_explicitHlsStopRequested = 0;
+  uint64_t m_explicitHlsStopCompleted = 0;
 
   TaskScheduler* m_scheduler = NULL;
   UsageEnvironment* m_env = NULL;

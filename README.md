@@ -166,6 +166,24 @@ playlist or segment files that are still being written. The first test URL is:
 http://<box-ip>:8090/stream.m3u8
 ```
 
+Web clients can explicitly release their HLS source instead of waiting for the
+playlist-client timeout:
+
+```text
+DELETE http://<box-ip>:8090/stream.m3u8?<same-query-as-playback>
+```
+
+The response is sent only after the daemon control loop has stopped an unused
+GStreamer source, closing the local Enigma2 `8001` encoder connection or the
+Dreamsource encoder pipeline. If another HLS or RTSP client still uses the
+shared source, only the requesting HLS client is removed. OpenWebif WebTV adds a
+unique `webtv_session` query value to
+each playback URL and waits for this `DELETE` before checking, zapping, or
+opening the next service. Late playlist reloads from the stopped session receive
+`410 Gone`, while the next WebTV session can start immediately. Transport-stream
+segment requests do not count as client heartbeats; only playlist reloads keep
+an HLS client active.
+
 The built-in HLS HTTP server accepts clients concurrently, so a slow segment
 download from one client does not block playlist or segment requests from
 another client. Completed segments are immutable and shared by reference between
