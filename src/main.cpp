@@ -1326,13 +1326,15 @@ public:
     }
   }
 
-  std::string playlist(const std::string& requestName) {
+  std::string playlist(const std::string& requestName, const std::string& parameters) {
     (void)requestName;
     std::lock_guard<std::mutex> lock(m_mutex);
+    const bool useBootstrap = bootstrapRequested(parameters);
     const bool liveReady = m_segments.size() >= m_startupPrefillSegments &&
       (!m_bootstrapSessionActive || m_liveBootstrapSession == m_bootstrapSession);
 
-    if (!liveReady && m_bootstrapEnabled && m_bootstrapSessionActive && m_bootstrapAsset) {
+    if (!liveReady && useBootstrap && m_bootstrapEnabled &&
+        m_bootstrapSessionActive && m_bootstrapAsset) {
       return bootstrapPlaylistLocked();
     }
 
@@ -1344,7 +1346,7 @@ public:
     if (visibleCount > HLS_PLAYLIST_SEGMENTS) visibleCount = HLS_PLAYLIST_SEGMENTS;
     size_t startIndex = visibleCount ? endIndex - visibleCount : endIndex;
 
-    if (liveReady && !m_liveSequenceOffsetSet) {
+    if (liveReady && useBootstrap && !m_liveSequenceOffsetSet) {
       m_liveSequenceOffset = m_bootstrapHighestPublished;
       m_liveSequenceOffsetSet = true;
       m_bootstrapTransitionUsed = m_liveSequenceOffset > 0;
@@ -1356,11 +1358,13 @@ public:
       }
     }
 
-    uint64_t mediaSequence = m_liveSequenceOffset + static_cast<uint64_t>(m_sequence) + 1ULL;
+    const uint64_t sequenceOffset = useBootstrap ? m_liveSequenceOffset : 0;
+    const bool bootstrapTransition = useBootstrap && m_bootstrapTransitionUsed;
+    uint64_t mediaSequence = sequenceOffset + static_cast<uint64_t>(m_sequence) + 1ULL;
     if (visibleCount) {
-      mediaSequence = m_liveSequenceOffset + static_cast<uint64_t>(m_segments[startIndex].sequence);
+      mediaSequence = sequenceOffset + static_cast<uint64_t>(m_segments[startIndex].sequence);
     } else if (!m_segments.empty()) {
-      mediaSequence = m_liveSequenceOffset + static_cast<uint64_t>(m_segments.front().sequence);
+      mediaSequence = sequenceOffset + static_cast<uint64_t>(m_segments.front().sequence);
     }
     const unsigned targetDuration = m_playlistTargetDuration ? m_playlistTargetDuration : m_targetDuration;
 
@@ -1370,8 +1374,8 @@ public:
         << "#EXT-X-TARGETDURATION:" << targetDuration << "\n"
         << "#EXT-X-MEDIA-SEQUENCE:" << mediaSequence << "\n";
 
-    const uint64_t bootstrapDiscontinuities = bootstrapCycleDiscontinuitiesLocked(m_liveSequenceOffset);
-    if (m_bootstrapTransitionUsed) {
+    const uint64_t bootstrapDiscontinuities = bootstrapCycleDiscontinuitiesLocked(sequenceOffset);
+    if (bootstrapTransition) {
       out << "#EXT-X-DISCONTINUITY-SEQUENCE:"
           << (bootstrapDiscontinuities + (startIndex > 0 ? 1ULL : 0ULL)) << "\n";
     }
@@ -1389,7 +1393,7 @@ public:
     }
 
     for (size_t i = startIndex; i < endIndex; ++i) {
-      if (m_bootstrapTransitionUsed && startIndex == 0 && i == 0) {
+      if (bootstrapTransition && startIndex == 0 && i == 0) {
         out << "#EXT-X-DISCONTINUITY\n";
       }
       out << "#EXTINF:" << m_segments[i].duration << ",\n"
@@ -1442,6 +1446,14 @@ private:
       begin = end + 1;
     }
     return "";
+  }
+
+  static bool bootstrapRequested(const std::string& parameters) {
+    std::string value = bootstrapQueryValue(parameters, "bootstrap");
+    if (value.empty()) return true;
+    std::transform(value.begin(), value.end(), value.begin(),
+      [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return value != "0" && value != "false" && value != "no" && value != "off";
   }
 
   static bool bootstrapQueryInt(const std::string& parameters, const char* key, int& value) {
@@ -2754,7 +2766,7 @@ private:
         segmentBuffer->beginBootstrapSession(parameters, parametersChanged);
       }
       recordPathRequest(true, false);
-      std::string body = segmentBuffer->playlist(uri);
+      std::string body = segmentBuffer->playlist(uri, parameters);
       if (!sendContent(client, 200, "OK", contentType(uri), body.c_str(), body.size(), method == "HEAD", false)) {
         daemonLog(LOG_WARNING, "HLS playlist send failed client=%s", clientHost.c_str());
       }
