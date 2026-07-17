@@ -613,20 +613,6 @@ ENIGMA2_LIVE555_HLS_BOOTSTRAP=0
 Disabling it restores the v12a behavior: the playlist remains empty until the
 normal live startup prefill is complete.
 
-The bootstrap can also be disabled for one client by adding `bootstrap=0` to
-the playlist URL:
-
-```text
-http://receiver:8090/stream.m3u8?bootstrap=0
-```
-
-This is intended for MediaSource-based browser players that cannot reliably
-continue when the playlist changes from the embedded presentation to the real
-encoder stream. Other clients keep the immediate startup card because the
-daemon-wide default is unchanged. A client using `bootstrap=0` receives an
-empty live playlist until the normal startup prefill is complete, then starts
-directly with real encoder segments and no bootstrap discontinuity.
-
 ## Bootstrap transition hotfix (v13a)
 
 v13a fixes a session-generation race discovered with VLC playlist reloads. A
