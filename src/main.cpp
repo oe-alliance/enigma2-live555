@@ -1084,7 +1084,7 @@ public:
     m_bootstrapEnabled = hlsBootstrapEnabled();
   }
 
-  void beginBootstrapSession(const std::string& parameters, bool forceRestart) {
+  void beginBootstrapSession(const std::string& parameters) {
     std::lock_guard<std::mutex> lock(m_mutex);
     if (!m_bootstrapEnabled) return;
     TsVideoCodec codec = m_bootstrapDefaultCodec;
@@ -1095,15 +1095,17 @@ public:
     const EmbeddedBootstrapAsset* requestedAsset = selectBootstrapAsset(codec, width, height);
     const bool sameAsset = m_bootstrapSessionActive && requestedAsset != NULL &&
       requestedAsset == m_bootstrapAsset;
-    const bool sameParameters = sameAsset && parameters == m_bootstrapRequestParameters;
 
-    // A playlist reload must never create a new bootstrap generation while the
-    // corresponding live ring is already running.  Otherwise the ring remains
-    // bound to the previous bootstrap session and liveReady can never become
-    // true.  A genuine URI change is still allowed to start a new generation;
-    // the following source restart will bind the live ring to that generation.
-    if (m_running && sameAsset && (!forceRestart || sameParameters)) {
+    // Client-only URI values such as webtv_session can change without restarting
+    // the source. Keep the generation bound to the running live ring unless the
+    // requested codec/resolution needs a different embedded asset.
+    if (m_running && sameAsset) {
       ++m_bootstrapRestartsSuppressed;
+      daemonLog(LOG_INFO,
+        "Reusing active HLS bootstrap generation=%s asset=%s session=%llu liveSession=%llu",
+        m_bootstrapGeneration.c_str(), m_bootstrapAsset->id,
+        static_cast<unsigned long long>(m_bootstrapSession),
+        static_cast<unsigned long long>(m_liveBootstrapSession));
       return;
     }
 
@@ -1480,7 +1482,6 @@ private:
                << std::setw(6) << std::setfill('0') << static_cast<long>(generationTime.tv_usec);
     m_bootstrapGeneration = generation.str();
     m_bootstrapAsset = asset;
-    m_bootstrapRequestParameters = parameters;
     m_bootstrapNamePrefix = m_baseName + "-bootstrap-" + asset->id + "-" + m_bootstrapGeneration + "-";
     m_bootstrapStartMonoUs = monotonicNowUs();
     m_bootstrapHighestPublished = 0;
@@ -2138,7 +2139,6 @@ private:
   uint64_t m_liveBootstrapSession = 0;
   std::string m_bootstrapGeneration;
   std::string m_bootstrapNamePrefix;
-  std::string m_bootstrapRequestParameters;
   int64_t m_bootstrapStartMonoUs = 0;
   uint64_t m_bootstrapHighestPublished = 0;
   uint64_t m_liveSequenceOffset = 0;
@@ -2751,7 +2751,7 @@ private:
         return;
       }
       if (firstActiveClient || parametersChanged) {
-        segmentBuffer->beginBootstrapSession(parameters, parametersChanged);
+        segmentBuffer->beginBootstrapSession(parameters);
       }
       recordPathRequest(true, false);
       std::string body = segmentBuffer->playlist(uri);

@@ -621,12 +621,12 @@ to the first generation. Because live publication intentionally requires both
 generations to match, the player then remained on **ENIGMA2 LIVE TV** forever
 even while real segments accumulated.
 
-Reloads for the same active bootstrap profile are now ignored while the live
-ring is running. A real URI parameter change still starts a new generation and
-waits for the corresponding source restart. The HiSilicon cold-start case is
-also handled: up to two leading live segments whose rounded duration exceeds the
-fixed playlist target are discarded while the embedded card remains visible.
-This avoids publishing a 7-8 second startup segment under
+Reloads that retain the same active bootstrap asset are ignored while the live
+ring is running. A URI change starts a new generation only when its codec or
+resolution selects a different embedded asset. The HiSilicon cold-start case
+is also handled: up to two leading live segments whose rounded duration exceeds
+the fixed playlist target are discarded while the embedded card remains
+visible. This avoids publishing a 7-8 second startup segment under
 `#EXT-X-TARGETDURATION:6`.
 
 A normal transition logs:
@@ -642,3 +642,16 @@ bootstrapTransition=1
 bootstrapRestartsSuppressed>=1
 startupOversizedDropped=0..2
 ```
+
+## Active HLS session reuse
+
+A new client URI, including a new OpenWebif `webtv_session`, no longer starts a
+new embedded bootstrap generation while a compatible live segment ring is
+already running. Client-only URI values do not necessarily restart the encoder.
+Resetting the bootstrap generation in that case leaves the running ring bound
+to the previous generation, so the playlist can never become live.
+
+The active generation is now retained whenever the requested codec and
+resolution select the same embedded asset. A codec or resolution change that
+selects a different asset still starts a new bootstrap generation. Source
+restarts bind the new live ring to whichever generation is active.
