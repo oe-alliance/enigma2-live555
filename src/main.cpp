@@ -431,6 +431,93 @@ struct EmbeddedBootstrapAsset {
 
 #include "bootstrap_segments.inc"
 
+static const uint64_t MPEG_TS_TIMESTAMP_MODULUS = 1ULL << 33;
+
+static uint64_t readPesTimestamp90k(const unsigned char* data) {
+  return (static_cast<uint64_t>(data[0] & 0x0e) << 29) |
+    (static_cast<uint64_t>(data[1]) << 22) |
+    (static_cast<uint64_t>(data[2] & 0xfe) << 14) |
+    (static_cast<uint64_t>(data[3]) << 7) |
+    static_cast<uint64_t>((data[4] & 0xfe) >> 1);
+}
+
+static void writePesTimestamp90k(unsigned char* data, uint64_t value) {
+  value %= MPEG_TS_TIMESTAMP_MODULUS;
+  data[0] = static_cast<unsigned char>((data[0] & 0xf1) | ((value >> 29) & 0x0e));
+  data[1] = static_cast<unsigned char>((value >> 22) & 0xff);
+  data[2] = static_cast<unsigned char>(((value >> 14) & 0xfe) | 0x01);
+  data[3] = static_cast<unsigned char>((value >> 7) & 0xff);
+  data[4] = static_cast<unsigned char>(((value << 1) & 0xfe) | 0x01);
+}
+
+static void rebasePesTimestamp90k(unsigned char* data, uint64_t offset90k) {
+  writePesTimestamp90k(data,
+    (readPesTimestamp90k(data) + offset90k) % MPEG_TS_TIMESTAMP_MODULUS);
+}
+
+static void rebasePcr90k(unsigned char* data, uint64_t offset90k) {
+  const uint64_t pcrModulus = MPEG_TS_TIMESTAMP_MODULUS * 300ULL;
+  const uint64_t base =
+    (static_cast<uint64_t>(data[0]) << 25) |
+    (static_cast<uint64_t>(data[1]) << 17) |
+    (static_cast<uint64_t>(data[2]) << 9) |
+    (static_cast<uint64_t>(data[3]) << 1) |
+    static_cast<uint64_t>(data[4] >> 7);
+  const uint64_t extension =
+    (static_cast<uint64_t>(data[4] & 0x01) << 8) |
+    static_cast<uint64_t>(data[5]);
+  const uint64_t rebased =
+    (base * 300ULL + extension + (offset90k % MPEG_TS_TIMESTAMP_MODULUS) * 300ULL) %
+    pcrModulus;
+  const uint64_t rebasedBase = rebased / 300ULL;
+  const uint16_t rebasedExtension = static_cast<uint16_t>(rebased % 300ULL);
+
+  data[0] = static_cast<unsigned char>((rebasedBase >> 25) & 0xff);
+  data[1] = static_cast<unsigned char>((rebasedBase >> 17) & 0xff);
+  data[2] = static_cast<unsigned char>((rebasedBase >> 9) & 0xff);
+  data[3] = static_cast<unsigned char>((rebasedBase >> 1) & 0xff);
+  data[4] = static_cast<unsigned char>(((rebasedBase & 0x01) << 7) |
+    (data[4] & 0x7e) | ((rebasedExtension >> 8) & 0x01));
+  data[5] = static_cast<unsigned char>(rebasedExtension & 0xff);
+}
+
+static void rebaseBootstrapSegment(std::vector<unsigned char>& data, uint64_t offset90k) {
+  if (!offset90k) return;
+  for (size_t offset = 0; offset + TS_PACKET_SIZE <= data.size(); offset += TS_PACKET_SIZE) {
+    unsigned char* packet = &data[offset];
+    if (packet[0] != 0x47) continue;
+
+    if ((packet[3] & 0x20) && packet[4] >= 1 &&
+        static_cast<size_t>(5 + packet[4]) <= TS_PACKET_SIZE) {
+      const unsigned char flags = packet[5];
+      size_t clockOffset = 6;
+      const size_t adaptationEnd = static_cast<size_t>(5 + packet[4]);
+      if ((flags & 0x10) && clockOffset + 6 <= adaptationEnd) {
+        rebasePcr90k(packet + clockOffset, offset90k);
+        clockOffset += 6;
+      }
+      if ((flags & 0x08) && clockOffset + 6 <= adaptationEnd) {
+        rebasePcr90k(packet + clockOffset, offset90k);
+      }
+    }
+
+    if (!tsPacketPayloadUnitStart(packet)) continue;
+    const size_t payload = tsPayloadOffset(packet);
+    if (payload == static_cast<size_t>(-1) || payload + 14 > TS_PACKET_SIZE ||
+        packet[payload] != 0x00 || packet[payload + 1] != 0x00 ||
+        packet[payload + 2] != 0x01 || (packet[payload + 6] & 0xc0) != 0x80) {
+      continue;
+    }
+    const unsigned ptsDtsFlags = (packet[payload + 7] >> 6) & 0x03;
+    if (ptsDtsFlags == 0x02 || ptsDtsFlags == 0x03) {
+      rebasePesTimestamp90k(packet + payload + 9, offset90k);
+    }
+    if (ptsDtsFlags == 0x03 && payload + 19 <= TS_PACKET_SIZE) {
+      rebasePesTimestamp90k(packet + payload + 14, offset90k);
+    }
+  }
+}
+
 static const EmbeddedBootstrapAsset* selectBootstrapAsset(TsVideoCodec codec, int width, int height) {
   if (width <= 0) width = 1280;
   if (height <= 0) height = 720;
@@ -1213,7 +1300,7 @@ public:
     m_patPacket.clear();
     m_pmtPacket.clear();
     m_running = true;
-    daemonLog(LOG_INFO, "Started HLS segment ring base='%s' target=%u playlistTarget=%u playlistSegments=%u maxSegments=%u playlistDelay=%ld playlistMode=publish-all startupPrefill=%u preferredStart=%.0fs independentSegments=0 expectedCodec=%s boundary=video-pes+rai/hevc-irap hevcConfigPrefix=1 clock=mpegts-pcr/source-validated cut=target+predict-next-access predictive=h265|h264-sparse-pcr minPredictive=%u%% bootstrap=%s bootstrapAsset=%s bootstrapText='ENIGMA2 LIVE TV' bootstrapInitial=%u zeroCopy=1 recycle=1 hotPathInfoLogs=0",
+    daemonLog(LOG_INFO, "Started HLS segment ring base='%s' target=%u playlistTarget=%u playlistSegments=%u maxSegments=%u playlistDelay=%ld playlistMode=publish-all startupPrefill=%u preferredStart=%.0fs independentSegments=0 expectedCodec=%s boundary=video-pes+rai/hevc-irap hevcConfigPrefix=1 clock=mpegts-pcr/source-validated cut=target+predict-next-access predictive=h265|h264-sparse-pcr minPredictive=%u%% bootstrap=%s bootstrapAsset=%s bootstrapTimeline=continuous-pcr-pts-dts bootstrapText='ENIGMA2 LIVE TV' bootstrapInitial=%u zeroCopy=1 recycle=1 hotPathInfoLogs=0",
       m_baseName.c_str(), m_targetDuration, m_playlistTargetDuration, static_cast<unsigned>(HLS_PLAYLIST_SEGMENTS),
       static_cast<unsigned>(m_maxSegments), configuredDelay,
       static_cast<unsigned>(m_startupPrefillSegments), m_preferredStartBehindSeconds,
@@ -1245,7 +1332,7 @@ public:
     m_patPacket.clear();
     m_pmtPacket.clear();
     daemonLog(LOG_INFO,
-      "Stopped HLS segment ring recycledBuffers=%llu codec=%s expectedCodec=%s raiAccess=%llu nalAccess=%llu h265NoRai=%llu h265IrapConfig=%llu h265IrapMissingConfig=%llu h265ConfigPrefixCuts=%llu h265RaiOnlyPes=%llu nalMalformedPes=%llu clock=%s pcrPid=0x%04x pcrCount=%llu pcrGapMax=%.3fms over500ms=%llu over1000ms=%llu pcrResets=%llu pcrBackwards=%llu pcrSparseAccepted=%llu pcrSourceConfirmed=%llu pcrSourceRebases=%llu fallbackPackets=%llu accessGapMax=%.3fms targetCuts=%llu predictiveCuts=%llu h264SparsePredictiveCuts=%llu bootstrapAsset=%s bootstrapPublished=%llu bootstrapPlaylists=%llu bootstrapSegments=%llu bootstrapTransition=%d liveOffset=%llu bootstrapRestartsSuppressed=%llu startupOversizedDropped=%llu",
+      "Stopped HLS segment ring recycledBuffers=%llu codec=%s expectedCodec=%s raiAccess=%llu nalAccess=%llu h265NoRai=%llu h265IrapConfig=%llu h265IrapMissingConfig=%llu h265ConfigPrefixCuts=%llu h265RaiOnlyPes=%llu nalMalformedPes=%llu clock=%s pcrPid=0x%04x pcrCount=%llu pcrGapMax=%.3fms over500ms=%llu over1000ms=%llu pcrResets=%llu pcrBackwards=%llu pcrSparseAccepted=%llu pcrSourceConfirmed=%llu pcrSourceRebases=%llu fallbackPackets=%llu accessGapMax=%.3fms targetCuts=%llu predictiveCuts=%llu h264SparsePredictiveCuts=%llu bootstrapAsset=%s bootstrapPublished=%llu bootstrapPlaylists=%llu bootstrapSegments=%llu bootstrapRebasedSegments=%llu bootstrapTransition=%d liveOffset=%llu bootstrapRestartsSuppressed=%llu startupOversizedDropped=%llu",
       static_cast<unsigned long long>(m_recycledBuffers),
       tsVideoCodecName(m_videoCodec),
       tsVideoCodecName(m_expectedVideoCodec),
@@ -1277,6 +1364,7 @@ public:
       static_cast<unsigned long long>(m_bootstrapHighestPublished),
       static_cast<unsigned long long>(m_bootstrapPlaylistResponses),
       static_cast<unsigned long long>(m_bootstrapSegmentResponses),
+      static_cast<unsigned long long>(m_bootstrapRebasedSegmentResponses),
       m_bootstrapTransitionUsed ? 1 : 0,
       static_cast<unsigned long long>(m_liveSequenceOffset),
       static_cast<unsigned long long>(m_bootstrapRestartsSuppressed),
@@ -1372,10 +1460,9 @@ public:
         << "#EXT-X-TARGETDURATION:" << targetDuration << "\n"
         << "#EXT-X-MEDIA-SEQUENCE:" << mediaSequence << "\n";
 
-    const uint64_t bootstrapDiscontinuities = bootstrapCycleDiscontinuitiesLocked(m_liveSequenceOffset);
     if (m_bootstrapTransitionUsed) {
       out << "#EXT-X-DISCONTINUITY-SEQUENCE:"
-          << (bootstrapDiscontinuities + (startIndex > 0 ? 1ULL : 0ULL)) << "\n";
+          << (startIndex > 0 ? 1 : 0) << "\n";
     }
     out << std::fixed << std::setprecision(3);
 
@@ -1419,11 +1506,33 @@ public:
       return false;
     }
     const size_t index = static_cast<size_t>((virtualSequence - 1ULL) % m_bootstrapAsset->segmentCount);
+    const uint64_t cycle = (virtualSequence - 1ULL) /
+      static_cast<uint64_t>(m_bootstrapAsset->segmentCount);
     const uint32_t offset = m_bootstrapAsset->offsets[index];
     const uint32_t size = m_bootstrapAsset->sizes[index];
     if (static_cast<size_t>(offset) + size > m_bootstrapAsset->dataSize) return false;
-    payload.data = m_bootstrapAsset->data + offset;
-    payload.size = size;
+    if (cycle == 0) {
+      payload.data = m_bootstrapAsset->data + offset;
+      payload.size = size;
+    } else {
+      std::shared_ptr<std::vector<unsigned char> > rebased(
+        new std::vector<unsigned char>(
+          m_bootstrapAsset->data + offset,
+          m_bootstrapAsset->data + offset + size));
+      const uint64_t ticksPerSegment =
+        static_cast<uint64_t>(HLS_BOOTSTRAP_PUBLISH_INTERVAL_US) *
+        90000ULL / 1000000ULL;
+      const uint64_t ticksPerCycle =
+        ticksPerSegment * static_cast<uint64_t>(m_bootstrapAsset->segmentCount);
+      const uint64_t offset90k =
+        ((cycle % MPEG_TS_TIMESTAMP_MODULUS) * ticksPerCycle) %
+        MPEG_TS_TIMESTAMP_MODULUS;
+      rebaseBootstrapSegment(*rebased, offset90k);
+      payload.owner = rebased;
+      payload.data = rebased->empty() ? NULL : &(*rebased)[0];
+      payload.size = rebased->size();
+      ++m_bootstrapRebasedSegmentResponses;
+    }
     payload.bootstrap = true;
     ++m_bootstrapSegmentResponses;
     return true;
@@ -1492,6 +1601,7 @@ private:
     ++m_bootstrapSession;
     m_bootstrapPlaylistResponses = 0;
     m_bootstrapSegmentResponses = 0;
+    m_bootstrapRebasedSegmentResponses = 0;
     m_bootstrapRestartsSuppressed = 0;
     daemonLog(LOG_INFO,
       "Started embedded HLS bootstrap generation=%s text='ENIGMA2 LIVE TV' requested=%s/%dx%d asset=%s segments=%u loopDuration=%.3fs initial=%u",
@@ -1515,11 +1625,6 @@ private:
     if (elapsedUs < 0) elapsedUs = 0;
     return static_cast<uint64_t>(HLS_BOOTSTRAP_INITIAL_SEGMENTS) +
       static_cast<uint64_t>(elapsedUs / HLS_BOOTSTRAP_PUBLISH_INTERVAL_US);
-  }
-
-  uint64_t bootstrapCycleDiscontinuitiesLocked(uint64_t sequence) const {
-    if (!m_bootstrapAsset || m_bootstrapAsset->segmentCount == 0 || sequence == 0) return 0;
-    return (sequence - 1ULL) / static_cast<uint64_t>(m_bootstrapAsset->segmentCount);
   }
 
   std::string bootstrapSegmentNameLocked(uint64_t virtualSequence) const {
@@ -1557,7 +1662,6 @@ private:
       published, static_cast<uint64_t>(HLS_PLAYLIST_SEGMENTS));
     const uint64_t startSequence = published >= visibleCount
       ? published - visibleCount + 1ULL : 1ULL;
-    const uint64_t discontinuitiesBefore = bootstrapCycleDiscontinuitiesLocked(startSequence);
     const unsigned targetDuration = m_playlistTargetDuration
       ? m_playlistTargetDuration : DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS;
 
@@ -1566,14 +1670,10 @@ private:
         << "#EXT-X-VERSION:3\n"
         << "#EXT-X-TARGETDURATION:" << targetDuration << "\n"
         << "#EXT-X-MEDIA-SEQUENCE:" << startSequence << "\n";
-    if (discontinuitiesBefore > 0) {
-      out << "#EXT-X-DISCONTINUITY-SEQUENCE:" << discontinuitiesBefore << "\n";
-    }
     out << std::fixed << std::setprecision(3);
     for (uint64_t sequence = startSequence; sequence <= published; ++sequence) {
       const size_t index = static_cast<size_t>(
         (sequence - 1ULL) % static_cast<uint64_t>(m_bootstrapAsset->segmentCount));
-      if (sequence > 1 && index == 0) out << "#EXT-X-DISCONTINUITY\n";
       out << "#EXTINF:"
           << static_cast<double>(m_bootstrapAsset->durationsUs[index]) / 1000000.0
           << ",\n/" << bootstrapSegmentNameLocked(sequence) << "\n";
@@ -2146,6 +2246,7 @@ private:
   bool m_bootstrapTransitionUsed = false;
   uint64_t m_bootstrapPlaylistResponses = 0;
   mutable uint64_t m_bootstrapSegmentResponses = 0;
+  mutable uint64_t m_bootstrapRebasedSegmentResponses = 0;
   uint64_t m_bootstrapRestartsSuppressed = 0;
   uint64_t m_startupOversizedSegmentsDropped = 0;
   unsigned m_targetDuration = DEFAULT_HLS_TARGET_DURATION_SECONDS;

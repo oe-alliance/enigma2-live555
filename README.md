@@ -591,8 +591,9 @@ As soon as the unchanged v9/v12a startup condition of three completed real
 segments is met, the playlist switches to the live ring. The virtual media
 sequence remains monotonic and the first real segment is preceded by
 `#EXT-X-DISCONTINUITY`, allowing PCR/PTS, codec parameter, and PID state to be
-reset cleanly. The segmenter hot path is unchanged; embedded segments are served
-as zero-copy views of read-only binary data.
+reset cleanly. The segmenter hot path is unchanged. The first embedded cycle is
+served as zero-copy views of read-only binary data; repeated cycles are rebased
+as described below.
 
 Useful log markers are:
 
@@ -655,3 +656,26 @@ The active generation is now retained whenever the requested codec and
 resolution select the same embedded asset. A codec or resolution change that
 selects a different asset still starts a new bootstrap generation. Source
 restarts bind the new live ring to whichever generation is active.
+
+## Continuous bootstrap timeline
+
+The embedded assets contain 12 seconds of media, while encoder startup can take
+longer when three real segments must be collected. Repeating the asset without
+adjustment resets its PCR, PTS, and DTS values at virtual segment seven. Although
+the playlist previously marked that reset with a discontinuity, Chrome and Edge
+can stop at this boundary and require a manual Play action.
+
+Repeated bootstrap segments are now copied on demand and their PCR, PTS, and DTS
+timestamps are advanced by 12 seconds per cycle. The bootstrap playlist remains
+continuous across asset cycles and reserves its only discontinuity for the
+actual bootstrap-to-live transition. The live segmenter and its zero-copy ring
+are unaffected.
+
+The startup log identifies this mode with:
+
+```text
+bootstrapTimeline=continuous-pcr-pts-dts
+```
+
+After a test that lasts beyond the first card cycle, the stop summary should
+show `bootstrapRebasedSegments` greater than zero.
