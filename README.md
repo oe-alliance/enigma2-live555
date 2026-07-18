@@ -241,10 +241,9 @@ in the playlist, so a segment from a freshly downloaded playlist remains
 available while the next live segment is cut.
 
 The first usable playlist is held back until at least three complete segments
-exist. It then publishes all completed segments and includes `EXT-X-START` so a
-new player begins behind the live edge with downloadable media already
-available. This avoids the former startup state in which delay `2` exposed only
-one segment and the player could stop at the first transition.
+exist. It then publishes the completed live window without forcing a preferred
+start offset. This avoids the former startup state in which delay `2` exposed
+only one segment and the player could stop at the first transition.
 
 The stable HLS values are built into the daemon and require no
 `/etc/default/enigma2-live555` file:
@@ -252,8 +251,9 @@ The stable HLS values are built into the daemon and require no
 ```text
 ENIGMA2_LIVE555_HLS_TARGET_DURATION=4
 ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_SEGMENTS=2
-ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS=10
 ENIGMA2_LIVE555_HLS_PLAYLIST_TARGET_DURATION=6
+ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS=5
+ENIGMA2_LIVE555_HLS_EXT_X_START=0
 ```
 
 Environment variables with these names remain optional overrides. For example,
@@ -265,16 +265,16 @@ echo 'ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_SEGMENTS=1' >> /etc/default/enigma2-liv
 /etc/init.d/enigma2-live555 restart
 ```
 
-For an A/B test without the preferred live-edge start hint, disable
+For an A/B test with the preferred live-edge start hint, enable
 `EXT-X-START` without changing segment or playlist timing:
 
 ```sh
-echo 'ENIGMA2_LIVE555_HLS_EXT_X_START=0' >> /etc/default/enigma2-live555
+echo 'ENIGMA2_LIVE555_HLS_EXT_X_START=1' >> /etc/default/enigma2-live555
 /etc/init.d/enigma2-live555 restart
 ```
 
-The default is enabled. Values `0`, `false`, `no`, and `off` omit the
-`#EXT-X-START` line from live playlists.
+The default is disabled. A non-false value enables the `#EXT-X-START` line;
+values `0`, `false`, `no`, and `off` omit it.
 
 The number of completed segments advertised in both bootstrap and live
 playlists can be changed independently for testing:
@@ -284,7 +284,7 @@ echo 'ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS=6' >> /etc/default/enigma2-live555
 /etc/init.d/enigma2-live555 restart
 ```
 
-The default is `10`; accepted values are `1` through `16`. The daemon continues
+The default is `5`; accepted values are `1` through `16`. The daemon continues
 to retain up to 16 segments internally, so reducing the advertised window does
 not remove the delivery reserve for requests based on an older playlist.
 

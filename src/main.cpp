@@ -94,7 +94,7 @@ static const unsigned HLS_PLAYLIST_TARGET_HEADROOM_SECONDS =
   DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS - DEFAULT_HLS_TARGET_DURATION_SECONDS;
 static_assert(DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS >= DEFAULT_HLS_TARGET_DURATION_SECONDS,
   "HLS playlist target duration must not be below the segment target duration");
-static const size_t DEFAULT_HLS_PLAYLIST_SEGMENTS = 10;
+static const size_t DEFAULT_HLS_PLAYLIST_SEGMENTS = 5;
 static const size_t HLS_MAX_BUFFERED_SEGMENTS = 16;
 // A live client needs several completed segments in its first usable
 // playlist. Publishing only one old segment while hiding two newer ones
@@ -168,7 +168,7 @@ static bool hlsBootstrapEnabled() {
 
 static bool hlsExtXStartEnabled() {
   const char* value = std::getenv(HLS_EXT_X_START_ENV);
-  if (!value || !*value) return true;
+  if (!value || !*value) return false;
   std::string normalized(value);
   std::transform(normalized.begin(), normalized.end(), normalized.begin(),
     [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
