@@ -264,6 +264,17 @@ echo 'ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_SEGMENTS=1' >> /etc/default/enigma2-liv
 /etc/init.d/enigma2-live555 restart
 ```
 
+For an A/B test without the preferred live-edge start hint, disable
+`EXT-X-START` without changing segment or playlist timing:
+
+```sh
+echo 'ENIGMA2_LIVE555_HLS_EXT_X_START=0' >> /etc/default/enigma2-live555
+/etc/init.d/enigma2-live555 restart
+```
+
+The default is enabled. Values `0`, `false`, `no`, and `off` omit the
+`#EXT-X-START` line from live playlists.
+
 `EXT-X-TARGETDURATION` is fixed for the complete HLS session. It must not
 oscillate while a client is playing. By default the playlist target is the
 configured segment target plus two seconds, so a segment target of `4` produces

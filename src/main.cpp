@@ -58,6 +58,7 @@ static const char* HLS_PLAYLIST_DELAY_ENV = "ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_
 static const char* HLS_TARGET_DURATION_ENV = "ENIGMA2_LIVE555_HLS_TARGET_DURATION";
 static const char* HLS_PLAYLIST_TARGET_DURATION_ENV = "ENIGMA2_LIVE555_HLS_PLAYLIST_TARGET_DURATION";
 static const char* HLS_BOOTSTRAP_ENV = "ENIGMA2_LIVE555_HLS_BOOTSTRAP";
+static const char* HLS_EXT_X_START_ENV = "ENIGMA2_LIVE555_HLS_EXT_X_START";
 static const char* DREAM_VIDEO_ENCODER = "/dev/venc0";
 static const char* DREAM_AUDIO_ENCODER = "/dev/aenc0";
 static const char* CLASSIC_ENCODER_LOCK_FILE = "/tmp/enigma2-classic-transcoding.lock";
@@ -157,6 +158,15 @@ static int64_t monotonicNowUs() {
 
 static bool hlsBootstrapEnabled() {
   const char* value = std::getenv(HLS_BOOTSTRAP_ENV);
+  if (!value || !*value) return true;
+  std::string normalized(value);
+  std::transform(normalized.begin(), normalized.end(), normalized.begin(),
+    [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+  return normalized != "0" && normalized != "false" && normalized != "no" && normalized != "off";
+}
+
+static bool hlsExtXStartEnabled() {
+  const char* value = std::getenv(HLS_EXT_X_START_ENV);
   if (!value || !*value) return true;
   std::string normalized(value);
   std::transform(normalized.begin(), normalized.end(), normalized.begin(),
@@ -1300,10 +1310,10 @@ public:
     m_patPacket.clear();
     m_pmtPacket.clear();
     m_running = true;
-    daemonLog(LOG_INFO, "Started HLS segment ring base='%s' target=%u playlistTarget=%u playlistSegments=%u maxSegments=%u playlistDelay=%ld playlistMode=publish-all startupPrefill=%u preferredStart=%.0fs independentSegments=0 expectedCodec=%s boundary=video-pes+rai/hevc-irap hevcConfigPrefix=1 clock=mpegts-pcr/source-validated cut=target+predict-next-access predictive=h265|h264-sparse-pcr minPredictive=%u%% bootstrap=%s bootstrapAsset=%s bootstrapTimeline=continuous-pcr-pts-dts bootstrapText='ENIGMA2 LIVE TV' bootstrapInitial=%u zeroCopy=1 recycle=1 hotPathInfoLogs=0",
+    daemonLog(LOG_INFO, "Started HLS segment ring base='%s' target=%u playlistTarget=%u playlistSegments=%u maxSegments=%u playlistDelay=%ld playlistMode=publish-all startupPrefill=%u preferredStart=%.0fs extXStart=%d independentSegments=0 expectedCodec=%s boundary=video-pes+rai/hevc-irap hevcConfigPrefix=1 clock=mpegts-pcr/source-validated cut=target+predict-next-access predictive=h265|h264-sparse-pcr minPredictive=%u%% bootstrap=%s bootstrapAsset=%s bootstrapTimeline=continuous-pcr-pts-dts bootstrapText='ENIGMA2 LIVE TV' bootstrapInitial=%u zeroCopy=1 recycle=1 hotPathInfoLogs=0",
       m_baseName.c_str(), m_targetDuration, m_playlistTargetDuration, static_cast<unsigned>(HLS_PLAYLIST_SEGMENTS),
       static_cast<unsigned>(m_maxSegments), configuredDelay,
-      static_cast<unsigned>(m_startupPrefillSegments), m_preferredStartBehindSeconds,
+      static_cast<unsigned>(m_startupPrefillSegments), m_preferredStartBehindSeconds, hlsExtXStartEnabled() ? 1 : 0,
       tsVideoCodecName(m_expectedVideoCodec), HLS_PREDICTIVE_CUT_MIN_PERCENT,
       m_bootstrapEnabled ? "embedded-ts" : "off",
       m_bootstrapAsset ? m_bootstrapAsset->id : "none", HLS_BOOTSTRAP_INITIAL_SEGMENTS);
@@ -1466,7 +1476,7 @@ public:
     }
     out << std::fixed << std::setprecision(3);
 
-    if (visibleCount) {
+    if (visibleCount && hlsExtXStartEnabled()) {
       double visibleDuration = 0.0;
       for (size_t i = startIndex; i < endIndex; ++i) {
         visibleDuration += m_segments[i].duration;
