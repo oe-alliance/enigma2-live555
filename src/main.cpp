@@ -55,6 +55,7 @@ static const char* RTSP_VIDEO_ONLY_ENV = "ENIGMA2_LIVE555_RTSP_VIDEO_ONLY";
 static const char* VIDEO_ONLY_ENV = "ENIGMA2_LIVE555_VIDEO_ONLY";
 static const char* VIDEO_PTS_OFFSET_ENV = "ENIGMA2_LIVE555_VIDEO_PTS_OFFSET_MS";
 static const char* HLS_PLAYLIST_DELAY_ENV = "ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_SEGMENTS";
+static const char* HLS_PLAYLIST_SEGMENTS_ENV = "ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS";
 static const char* HLS_TARGET_DURATION_ENV = "ENIGMA2_LIVE555_HLS_TARGET_DURATION";
 static const char* HLS_PLAYLIST_TARGET_DURATION_ENV = "ENIGMA2_LIVE555_HLS_PLAYLIST_TARGET_DURATION";
 static const char* HLS_BOOTSTRAP_ENV = "ENIGMA2_LIVE555_HLS_BOOTSTRAP";
@@ -93,7 +94,7 @@ static const unsigned HLS_PLAYLIST_TARGET_HEADROOM_SECONDS =
   DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS - DEFAULT_HLS_TARGET_DURATION_SECONDS;
 static_assert(DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS >= DEFAULT_HLS_TARGET_DURATION_SECONDS,
   "HLS playlist target duration must not be below the segment target duration");
-static const size_t HLS_PLAYLIST_SEGMENTS = 10;
+static const size_t DEFAULT_HLS_PLAYLIST_SEGMENTS = 10;
 static const size_t HLS_MAX_BUFFERED_SEGMENTS = 16;
 // A live client needs several completed segments in its first usable
 // playlist. Publishing only one old segment while hiding two newer ones
@@ -298,6 +299,24 @@ static long hlsPlaylistDelaySegments() {
     delay = MAX_HLS_PLAYLIST_DELAY_SEGMENTS;
   }
   return delay;
+}
+
+static size_t hlsPlaylistSegments() {
+  const char* value = std::getenv(HLS_PLAYLIST_SEGMENTS_ENV);
+  if (!value || !*value) return DEFAULT_HLS_PLAYLIST_SEGMENTS;
+  char* end = NULL;
+  errno = 0;
+  long segments = std::strtol(value, &end, 10);
+  if (errno || end == value || *end || segments < 1) {
+    daemonLog(LOG_WARNING, "Ignoring invalid %s='%s'", HLS_PLAYLIST_SEGMENTS_ENV, value);
+    return DEFAULT_HLS_PLAYLIST_SEGMENTS;
+  }
+  if (segments > static_cast<long>(HLS_MAX_BUFFERED_SEGMENTS)) {
+    daemonLog(LOG_WARNING, "Clamping %s=%ld to %u",
+      HLS_PLAYLIST_SEGMENTS_ENV, segments, static_cast<unsigned>(HLS_MAX_BUFFERED_SEGMENTS));
+    segments = static_cast<long>(HLS_MAX_BUFFERED_SEGMENTS);
+  }
+  return static_cast<size_t>(segments);
 }
 
 static unsigned hlsTargetDurationSeconds() {
@@ -1233,6 +1252,7 @@ public:
     m_generation = generation.str();
     m_targetDuration = targetDuration ? targetDuration : DEFAULT_HLS_TARGET_DURATION_SECONDS;
     m_maxSegments = maxSegments ? maxSegments : HLS_MAX_BUFFERED_SEGMENTS;
+    m_playlistSegments = std::min(hlsPlaylistSegments(), m_maxSegments);
     m_segments.clear();
     m_current.clear();
     m_pending.clear();
@@ -1311,7 +1331,7 @@ public:
     m_pmtPacket.clear();
     m_running = true;
     daemonLog(LOG_INFO, "Started HLS segment ring base='%s' target=%u playlistTarget=%u playlistSegments=%u maxSegments=%u playlistDelay=%ld playlistMode=publish-all startupPrefill=%u preferredStart=%.0fs extXStart=%d independentSegments=0 expectedCodec=%s boundary=video-pes+rai/hevc-irap hevcConfigPrefix=1 clock=mpegts-pcr/source-validated cut=target+predict-next-access predictive=h265|h264-sparse-pcr minPredictive=%u%% bootstrap=%s bootstrapAsset=%s bootstrapTimeline=continuous-pcr-pts-dts bootstrapText='ENIGMA2 LIVE TV' bootstrapInitial=%u zeroCopy=1 recycle=1 hotPathInfoLogs=0",
-      m_baseName.c_str(), m_targetDuration, m_playlistTargetDuration, static_cast<unsigned>(HLS_PLAYLIST_SEGMENTS),
+      m_baseName.c_str(), m_targetDuration, m_playlistTargetDuration, static_cast<unsigned>(m_playlistSegments),
       static_cast<unsigned>(m_maxSegments), configuredDelay,
       static_cast<unsigned>(m_startupPrefillSegments), m_preferredStartBehindSeconds, hlsExtXStartEnabled() ? 1 : 0,
       tsVideoCodecName(m_expectedVideoCodec), HLS_PREDICTIVE_CUT_MIN_PERCENT,
@@ -1441,7 +1461,7 @@ public:
     // withholding media that can already be downloaded into their buffer.
     size_t endIndex = liveReady ? m_segments.size() : 0;
     size_t visibleCount = endIndex;
-    if (visibleCount > HLS_PLAYLIST_SEGMENTS) visibleCount = HLS_PLAYLIST_SEGMENTS;
+    if (visibleCount > m_playlistSegments) visibleCount = m_playlistSegments;
     size_t startIndex = visibleCount ? endIndex - visibleCount : endIndex;
 
     if (liveReady && !m_liveSequenceOffsetSet) {
@@ -1669,7 +1689,7 @@ private:
     ++m_bootstrapPlaylistResponses;
 
     const uint64_t visibleCount = std::min<uint64_t>(
-      published, static_cast<uint64_t>(HLS_PLAYLIST_SEGMENTS));
+      published, static_cast<uint64_t>(m_playlistSegments));
     const uint64_t startSequence = published >= visibleCount
       ? published - visibleCount + 1ULL : 1ULL;
     const unsigned targetDuration = m_playlistTargetDuration
@@ -2261,6 +2281,7 @@ private:
   uint64_t m_startupOversizedSegmentsDropped = 0;
   unsigned m_targetDuration = DEFAULT_HLS_TARGET_DURATION_SECONDS;
   unsigned m_playlistTargetDuration = DEFAULT_HLS_PLAYLIST_TARGET_DURATION_SECONDS;
+  size_t m_playlistSegments = DEFAULT_HLS_PLAYLIST_SEGMENTS;
   size_t m_startupPrefillSegments = HLS_MIN_STARTUP_PREFILL_SEGMENTS;
   double m_preferredStartBehindSeconds =
     static_cast<double>(HLS_PREFERRED_START_TARGET_DURATIONS) *

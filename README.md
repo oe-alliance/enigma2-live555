@@ -252,6 +252,7 @@ The stable HLS values are built into the daemon and require no
 ```text
 ENIGMA2_LIVE555_HLS_TARGET_DURATION=4
 ENIGMA2_LIVE555_HLS_PLAYLIST_DELAY_SEGMENTS=2
+ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS=10
 ENIGMA2_LIVE555_HLS_PLAYLIST_TARGET_DURATION=6
 ```
 
@@ -274,6 +275,18 @@ echo 'ENIGMA2_LIVE555_HLS_EXT_X_START=0' >> /etc/default/enigma2-live555
 
 The default is enabled. Values `0`, `false`, `no`, and `off` omit the
 `#EXT-X-START` line from live playlists.
+
+The number of completed segments advertised in both bootstrap and live
+playlists can be changed independently for testing:
+
+```sh
+echo 'ENIGMA2_LIVE555_HLS_PLAYLIST_SEGMENTS=6' >> /etc/default/enigma2-live555
+/etc/init.d/enigma2-live555 restart
+```
+
+The default is `10`; accepted values are `1` through `16`. The daemon continues
+to retain up to 16 segments internally, so reducing the advertised window does
+not remove the delivery reserve for requests based on an older playlist.
 
 `EXT-X-TARGETDURATION` is fixed for the complete HLS session. It must not
 oscillate while a client is playing. By default the playlist target is the
